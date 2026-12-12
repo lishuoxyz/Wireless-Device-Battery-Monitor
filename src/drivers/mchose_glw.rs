@@ -15,6 +15,12 @@
 //! Only this read is sent. The keyboard decides on its own when to sleep, so the receiver is asked at
 //! most every ASK_EVERY and the last reading is kept in between. A receiver that never answered
 //! (a K87S, or a dead link) is not shown.
+//!
+//! `3837:300D` is not a receiver but the MIX87-III's own USB id (its USB bus-reported name is
+//! "Mix 87-III"): it exposes a keyboard, a consumer/mouse and this vendor collection. The wired-only
+//! model answers the func-config read with a constant `0x10` in the battery byte and never reports
+//! charging, which used to show as a frozen 16 %. A battery model on its cable does report charging,
+//! so that id is listed only while it reports charging; the wired-only keyboard is left out.
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,9 +29,8 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, sleep_ms};
 
 const VID: u16 = 0x3837;
-/// The common receiver and the Mix 87-III's (3837:300D: the original C++ BatteryHub 1.1.3, not tried
-/// on hardware).
-const MODELS: [(u16, &str); 2] = [(0x3033, "MCHOSE keyboard"), (0x300D, "MCHOSE Mix 87-III")];
+/// The common receiver, and the MIX87-III's own USB id (`cable`: listed only while charging).
+const MODELS: [(u16, &str, bool); 2] = [(0x3033, "MCHOSE keyboard", false), (0x300D, "MCHOSE Mix 87-III", true)];
 const FLAG_REQUEST: u8 = 0x55;
 const FLAG_REPLY: u8 = 0xAA;
 pub const CMD_FUNC_CONFIG: u8 = 0x05;
@@ -93,12 +98,18 @@ struct State {
 static STATE: Mutex<[State; 2]> = Mutex::new([State { asked: None, last: None }, State { asked: None, last: None }]);
 
 pub fn poll(ctx: &mut PollContext) {
-    for (at, (pid, fallback)) in MODELS.into_iter().enumerate() {
-        poll_model(ctx, at, pid, fallback);
+    for (at, (pid, fallback, cable)) in MODELS.into_iter().enumerate() {
+        poll_model(ctx, at, pid, fallback, cable);
     }
 }
 
-fn poll_model(ctx: &mut PollContext, at: usize, pid: u16, fallback: &str) {
+/// Whether this id is a battery device to list: the common receiver always, the MIX87-III cable only
+/// while it reports charging (a wired-only keyboard has no battery and always answers `0x10`).
+fn lists(cable: bool, connected: bool, charging: bool) -> bool {
+    !cable || (connected && charging)
+}
+
+fn poll_model(ctx: &mut PollContext, at: usize, pid: u16, fallback: &str, cable: bool) {
     if ctx.is_claimed(VID, pid) {
         return;
     }
@@ -119,11 +130,14 @@ fn poll_model(ctx: &mut PollContext, at: usize, pid: u16, fallback: &str) {
     }
     let Some(((level, charging), measured_at)) = st.last else { return }; // never answered
     drop(states);
+    // A one-letter product string says nothing ("M" on the MIX87-III); use the model name then.
+    let product = hid::product_string(first);
+    let name = if product.trim().len() < 3 { fallback.to_string() } else { display_name(&product, fallback) };
     let base = DeviceStatus {
         key: format!("mchose:3837:{pid:04x}"),
-        name: display_name(&hid::product_string(first), fallback),
+        name,
         kind: DeviceKind::Keyboard,
-        via: "2.4 GHz receiver".into(),
+        via: if cable { "USB cable".into() } else { "2.4 GHz receiver".into() },
         hw: Some((VID, pid)),
         grace_sec: 1800,
         ..Default::default()
@@ -134,6 +148,11 @@ fn poll_model(ctx: &mut PollContext, at: usize, pid: u16, fallback: &str) {
     } else {
         DeviceStatus { percent: level, charging, measured_at: Some(measured_at), ..base }
     };
+    if !lists(cable, s.connected, s.charging) {
+        // Not a battery reading: claim the id so no fallback driver lists it either.
+        ctx.claim(VID, pid);
+        return;
+    }
     ctx.add(s, VID, pid);
 }
 
@@ -177,5 +196,33 @@ mod tests {
         assert_eq!(display_name("MCHOSE G75 V2 2.4G", "MCHOSE keyboard"), "MCHOSE G75 V2");
         assert_eq!(display_name("MCHOSE K99 V3 2.4G", "MCHOSE keyboard"), "MCHOSE K99 V3");
         assert_eq!(display_name("", "MCHOSE keyboard"), "MCHOSE keyboard");
+    }
+
+    #[test]
+    fn wired_only_mix87_is_not_listed() {
+        // The MIX87-III cable id answers 0x10 in the battery byte and never reports charging: it has
+        // no battery, so it must not show a frozen 16 %.
+        assert!(!lists(true, true, false));
+        assert!(!lists(true, false, false));
+        assert!(!lists(true, false, true));
+        assert!(lists(true, true, true));
+        // The shared 2.4 GHz receiver keeps its old behaviour (also while the keyboard sleeps).
+        assert!(lists(false, true, false));
+        assert!(lists(false, false, false));
+    }
+
+    #[test]
+    fn wired_only_mix87_reply_is_not_a_reading() {
+        // Captured from a MIX87-III wired keyboard (65-byte reply, report ID 0 already stripped):
+        // the frame is a valid func-config answer, but byte 32 is the constant 0x10.
+        let mut r = vec![0u8; 64];
+        r[..8].copy_from_slice(&[0xAA, 0x05, 0x00, 0xFC, 0x38, 0x00, 0x00, 0x00]);
+        r[8..40].copy_from_slice(&[
+            0x50, 0x00, 0xAA, 0xBB, 0x01, 0x01, 0x00, 0x06, 0x06, 0x64, 0x02, 0x00, 0x01, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            0x02, 0x32, 0x02, 0x00, 0x01, 0xEE, 0x00, 0xF1,
+        ]);
+        r[40..].fill(0x10);
+        assert_eq!(parse_func_config(&r), Some((16, false)));
+        assert!(!lists(true, true, false));
     }
 }
